@@ -17,12 +17,8 @@ namespace Jetfyx.FixGateway.Models
         // Time in Force: "IOC", "GTC", "FOK"
         public string TimeInForce { get; set; } = "IOC";
         
-        // Stop Loss & Take Profit (optional - for bracket orders)
-        public decimal StopLoss { get; set; } = 0;
-        public decimal TakeProfit { get; set; } = 0;
-        
-        // For modifying existing orders (Scenario 1)
-        public string OrigClOrdID { get; set; } = "";  // Original order ID to modify
-        public string RequestType { get; set; } = "New"; // "New", "ModifySLTP", "Cancel"
+        // For modifying existing orders
+        public string OrigClOrdID { get; set; } = "";  // Original order ID to modify/cancel
+        public string RequestType { get; set; } = "New"; // "New" or "Cancel"
     }
 }
