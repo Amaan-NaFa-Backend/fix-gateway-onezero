@@ -14,8 +14,8 @@ namespace Jetfyx.FixGateway.Models
         // Price (required for Limit/Stop orders)
         public decimal Price { get; set; } = 0;
         
-        // Time in Force: "IOC", "GTC", "FOK"
-        public string TimeInForce { get; set; } = "IOC";
+        // Time in Force: "FOK", "GTC"
+        public string TimeInForce { get; set; } = "FOK";
         
         // For modifying existing orders
         public string OrigClOrdID { get; set; } = "";  // Original order ID to modify/cancel

@@ -21,7 +21,7 @@ namespace JetFyxClient
 
         public string OrderType { get; set; } = "Market";
         public decimal Price { get; set; } = 0;
-        public string TimeInForce { get; set; } = "IOC";
+        public string TimeInForce { get; set; } = "FOK";
 
         public string OrigClOrdID { get; set; } = "";
         public string RequestType { get; set; } = "New";
@@ -321,7 +321,7 @@ namespace JetFyxClient
                 Side = side,
                 Quantity = units,
                 OrderType = "Market",
-                TimeInForce = "IOC",
+                TimeInForce = "FOK",
                 RequestType = "New"
             };
 
@@ -438,7 +438,7 @@ namespace JetFyxClient
                 Side = closeSide,                    // OPPOSITE SIDE!
                 Quantity = position.Quantity,        // Same quantity
                 OrderType = "Market",
-                TimeInForce = "IOC",
+                TimeInForce = "FOK",
                 RequestType = "New"                  // Still a NEW order (not cancel)
             };
 

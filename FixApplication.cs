@@ -159,10 +159,9 @@ namespace Jetfyx.FixGateway
 
             char tif = req.TimeInForce.ToUpper() switch
             {
-                "IOC" => QuickFix.Fields.TimeInForce.IMMEDIATE_OR_CANCEL,
-                "GTC" => QuickFix.Fields.TimeInForce.GOOD_TILL_CANCEL,
                 "FOK" => QuickFix.Fields.TimeInForce.FILL_OR_KILL,
-                _ => QuickFix.Fields.TimeInForce.IMMEDIATE_OR_CANCEL
+                "GTC" => QuickFix.Fields.TimeInForce.GOOD_TILL_CANCEL,
+                _ => QuickFix.Fields.TimeInForce.FILL_OR_KILL
             };
 
             var order = new NewOrderSingle(
