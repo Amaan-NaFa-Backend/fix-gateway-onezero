@@ -1,5 +1,6 @@
 using StackExchange.Redis;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -292,7 +293,31 @@ namespace Jetfyx.FixGateway.Messaging
                 
                 json = orderField.Value.ToString();
                 Console.WriteLine($"[STREAM RAW] ID={messageId} | {json}");
-                
+
+                // ================================================================
+                // ROUTE NON-ORDER REQUESTS (Positions, Collateral)
+                // ================================================================
+                var jsonObj = JObject.Parse(json);
+                string requestType = jsonObj.Value<string>("RequestType") ?? "New";
+
+                if (requestType.Equals("POSITIONS", StringComparison.OrdinalIgnoreCase))
+                {
+                    string account = jsonObj.Value<string>("Account") ?? "";
+                    Console.WriteLine($"[STREAM ROUTER] Routing POSITIONS request for Account={account}");
+                    _fixApp.SendRequestForPositions(account);
+                    await _db.StreamAcknowledgeAsync(StreamName, ConsumerGroupName, messageId);
+                    return;
+                }
+
+                if (requestType.Equals("COLLATERAL", StringComparison.OrdinalIgnoreCase))
+                {
+                    string account = jsonObj.Value<string>("Account") ?? "";
+                    Console.WriteLine($"[STREAM ROUTER] Routing COLLATERAL request for Account={account}");
+                    _fixApp.SendCollateralInquiry(account);
+                    await _db.StreamAcknowledgeAsync(StreamName, ConsumerGroupName, messageId);
+                    return;
+                }
+
                 // Deserialize the order
                 var req = JsonConvert.DeserializeObject<JetFyxOrderRequest>(json);
                 if (req == null)

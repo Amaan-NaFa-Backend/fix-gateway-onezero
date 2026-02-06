@@ -1,0 +1,2 @@
+[2026-02-06 11:54:34.491] [PASS] 9.a: CollInquiryID in Ack | CollInquiryID=COLL_a4aa67e5cfbd TotalExpected=0
+[2026-02-06 12:02:44.613] [PASS] 9.a: CollInquiryID in Ack | CollInquiryID=COLL_07ac46a21427 TotalExpected=0

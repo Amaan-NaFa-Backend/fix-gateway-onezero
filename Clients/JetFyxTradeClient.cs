@@ -30,11 +30,36 @@ namespace JetFyxClient
     public class TradeUpdate
     {
         public string ClOrdID { get; set; } = "";
-        public string OrderID { get; set; } = "";  // Broker's ID
+        public string OrderID { get; set; } = "";
         public string Status { get; set; } = "";
-        public decimal Price { get; set; }
         public string Reason { get; set; } = "";
         public DateTime Timestamp { get; set; }
+
+        // AvgPx is the canonical field from gateway
+        public decimal AvgPx { get; set; }
+        // Price kept for backward compat (maps to AvgPx if AvgPx is 0)
+        public decimal Price { get; set; }
+
+        // Conformance fields
+        public string ExecType { get; set; } = "";
+        public char ExecTypeRaw { get; set; }
+        public char OrdStatusRaw { get; set; }
+        public string Symbol { get; set; } = "";
+        public string Side { get; set; } = "";
+        public char SideRaw { get; set; }
+        public decimal OrderQty { get; set; }
+        public decimal LastPx { get; set; }
+        public decimal LastQty { get; set; }
+        public decimal CumQty { get; set; }
+        public decimal LeavesQty { get; set; }
+        public string OrdType { get; set; } = "";
+        public string TimeInForce { get; set; } = "";
+        public int OrdRejReason { get; set; } = -1;
+        public string OrdRejReasonText { get; set; } = "";
+        public string OrigClOrdID { get; set; } = "";
+
+        // Helper: get best price (AvgPx preferred, fallback to Price)
+        public decimal FillPrice => AvgPx > 0 ? AvgPx : Price;
     }
 
     // ========================================================================
@@ -134,10 +159,13 @@ namespace JetFyxClient
                 while (true)
                 {
                     Console.WriteLine("\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
-                    Console.WriteLine("[1] BUY  - Open Long Position");
-                    Console.WriteLine("[2] SELL - Open Short Position");
-                    Console.WriteLine("[3] CLOSE - Close an Existing Position");
-                    Console.WriteLine("[4] VIEW  - View Open Positions");
+                    Console.WriteLine("[1] BUY    - Open Long Position");
+                    Console.WriteLine("[2] SELL   - Open Short Position");
+                    Console.WriteLine("[3] CLOSE  - Close an Existing Position");
+                    Console.WriteLine("[4] VIEW   - View Open Positions");
+                    Console.WriteLine("[5] CANCEL - Cancel Pending Order (5.g)");
+                    Console.WriteLine("[6] POS    - Request Positions (8.a)");
+                    Console.WriteLine("[7] COLL   - Request Collateral (8.b)");
                     Console.WriteLine("[Q] Quit");
                     Console.WriteLine("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
                     Console.Write(" > ");
@@ -150,6 +178,9 @@ namespace JetFyxClient
                     else if (key == ConsoleKey.D2) await OpenPosition(db, "Sell");
                     else if (key == ConsoleKey.D3) await ClosePosition(db);
                     else if (key == ConsoleKey.D4) ViewOpenPositions();
+                    else if (key == ConsoleKey.D5) await CancelPendingOrder(db);
+                    else if (key == ConsoleKey.D6) await RequestPositions(db);
+                    else if (key == ConsoleKey.D7) await RequestCollateral(db);
                 }
             }
             catch (Exception ex)
@@ -209,8 +240,8 @@ namespace JetFyxClient
                                 if (CloseOrders.ContainsKey(update.ClOrdID))
                                 {
                                     var originalPosition = CloseOrders[update.ClOrdID];
-                                    decimal exitPrice = update.Price;
-                                    
+                                    decimal exitPrice = update.FillPrice;
+
                                     // Calculate P&L
                                     decimal pnl = CalculatePnL(originalPosition, exitPrice);
                                     TotalPnL += pnl;
@@ -251,7 +282,7 @@ namespace JetFyxClient
                                         Side = originalOrder.Side,
                                         Quantity = originalOrder.Quantity,
                                         QuantityLots = originalOrder.Quantity / GetContractSize(originalOrder.Symbol),
-                                        FilledPrice = update.Price,
+                                        FilledPrice = update.FillPrice,
                                         FilledTime = DateTime.Now,
                                         IsClosed = false
                                     };
@@ -276,8 +307,10 @@ namespace JetFyxClient
                             };
 
                             Console.ForegroundColor = color;
-                            Console.WriteLine($"[EXECUTION] {update.Status.ToUpper()} | ClOrdID: {update.ClOrdID} | OrderID: {update.OrderID}");
-                            if (update.Price > 0) Console.WriteLine($"  Price: {update.Price}");
+                            Console.WriteLine($"[EXECUTION] {update.Status.ToUpper()} | ExecType: {update.ExecType} | ClOrdID: {update.ClOrdID} | OrderID: {update.OrderID}");
+                            if (update.FillPrice > 0) Console.WriteLine($"  AvgPx: {update.FillPrice} | LastPx: {update.LastPx} | CumQty: {update.CumQty}");
+                            if (!string.IsNullOrEmpty(update.Symbol)) Console.WriteLine($"  Symbol: {update.Symbol} | Side: {update.Side} | OrdType: {update.OrdType} | TIF: {update.TimeInForce}");
+                            if (update.OrdRejReason >= 0) Console.WriteLine($"  OrdRejReason: {update.OrdRejReason} ({update.OrdRejReasonText})");
                             if (!string.IsNullOrEmpty(update.Reason)) Console.WriteLine($"  Reason: {update.Reason}");
                             Console.ResetColor();
                             Console.Write(" > ");
@@ -455,7 +488,7 @@ namespace JetFyxClient
                 position.IsClosed = true;
 
                 Console.ForegroundColor = ConsoleColor.Magenta;
-                Console.WriteLine($"\n✓ [CLOSE SENT] {closeSide} {position.QuantityLots} lots {position.Symbol}");
+                Console.WriteLine($"\n[CLOSE SENT] {closeSide} {position.QuantityLots} lots {position.Symbol}");
                 Console.WriteLine($"  Closing position: {position.Side} @ {position.FilledPrice}");
                 Console.WriteLine($"  ClOrdID: {closeOrder.ClOrdID}");
                 Console.ResetColor();
@@ -464,9 +497,123 @@ namespace JetFyxClient
             {
                 PendingOrders.Remove(closeOrder.ClOrdID);
                 Console.ForegroundColor = ConsoleColor.Red;
-                Console.WriteLine($"\n✗ [ERROR] {ex.Message}");
+                Console.WriteLine($"\n[ERROR] {ex.Message}");
                 Console.ResetColor();
             }
+        }
+
+        // ========================================================================
+        // CANCEL PENDING ORDER - Conformance 5.g
+        // ========================================================================
+        static async Task CancelPendingOrder(IDatabase db)
+        {
+            var pendingList = PendingOrders.ToList();
+
+            if (pendingList.Count == 0)
+            {
+                // Allow manual cancel by ClOrdID
+                Console.Write("\nEnter ClOrdID to cancel: ");
+                string? clOrdID = Console.ReadLine();
+                if (string.IsNullOrWhiteSpace(clOrdID)) return;
+
+                Console.Write("Symbol: ");
+                string? symbol = Console.ReadLine();
+                if (string.IsNullOrWhiteSpace(symbol)) return;
+
+                Console.Write("Side (Buy/Sell): ");
+                string? side = Console.ReadLine();
+                if (string.IsNullOrWhiteSpace(side)) return;
+
+                Console.Write("Quantity (units): ");
+                string? qtyInput = Console.ReadLine();
+                if (!decimal.TryParse(qtyInput, out decimal qty)) return;
+
+                var cancelReq = new JetFyxOrderRequest
+                {
+                    ClOrdID = Guid.NewGuid().ToString("N")[..8],
+                    OrigClOrdID = clOrdID,
+                    Symbol = symbol.ToUpper(),
+                    Side = side,
+                    Quantity = qty,
+                    RequestType = "Cancel"
+                };
+
+                string json = JsonConvert.SerializeObject(cancelReq);
+                await db.StreamAddAsync("trades:requests", "order", json);
+
+                Console.ForegroundColor = ConsoleColor.Yellow;
+                Console.WriteLine($"[CANCEL SENT] OrigClOrdID={clOrdID} CancelID={cancelReq.ClOrdID}");
+                Console.ResetColor();
+                return;
+            }
+
+            Console.WriteLine("\n━━━ PENDING ORDERS ━━━");
+            int i = 1;
+            foreach (var kv in pendingList)
+            {
+                Console.WriteLine($"  [{i}] ClOrdID={kv.Key} | {kv.Value.Side} {kv.Value.Quantity} {kv.Value.Symbol}");
+                i++;
+            }
+
+            Console.Write("Select # to cancel: ");
+            string? input = Console.ReadLine();
+            if (!int.TryParse(input, out int num) || num < 1 || num > pendingList.Count) return;
+
+            var selected = pendingList[num - 1];
+            var cancel = new JetFyxOrderRequest
+            {
+                ClOrdID = Guid.NewGuid().ToString("N")[..8],
+                OrigClOrdID = selected.Key,
+                Symbol = selected.Value.Symbol,
+                Side = selected.Value.Side,
+                Quantity = selected.Value.Quantity,
+                RequestType = "Cancel"
+            };
+
+            string cancelJson = JsonConvert.SerializeObject(cancel);
+            await db.StreamAddAsync("trades:requests", "order", cancelJson);
+
+            Console.ForegroundColor = ConsoleColor.Yellow;
+            Console.WriteLine($"[CANCEL SENT] OrigClOrdID={selected.Key} CancelID={cancel.ClOrdID}");
+            Console.ResetColor();
+        }
+
+        // ========================================================================
+        // REQUEST POSITIONS - Conformance 8.a
+        // ========================================================================
+        static async Task RequestPositions(IDatabase db)
+        {
+            Console.Write("\nAccount ID: ");
+            string? account = Console.ReadLine();
+            if (string.IsNullOrWhiteSpace(account)) return;
+
+            var request = new { RequestType = "POSITIONS", Account = account };
+            string json = JsonConvert.SerializeObject(request);
+            await db.StreamAddAsync("trades:requests", "order", json);
+
+            Console.ForegroundColor = ConsoleColor.Cyan;
+            Console.WriteLine($"[SENT] Position Request for Account={account}");
+            Console.WriteLine("  Responses will appear on the gateway console (position_stream).");
+            Console.ResetColor();
+        }
+
+        // ========================================================================
+        // REQUEST COLLATERAL - Conformance 8.b
+        // ========================================================================
+        static async Task RequestCollateral(IDatabase db)
+        {
+            Console.Write("\nAccount ID: ");
+            string? account = Console.ReadLine();
+            if (string.IsNullOrWhiteSpace(account)) return;
+
+            var request = new { RequestType = "COLLATERAL", Account = account };
+            string json = JsonConvert.SerializeObject(request);
+            await db.StreamAddAsync("trades:requests", "order", json);
+
+            Console.ForegroundColor = ConsoleColor.Cyan;
+            Console.WriteLine($"[SENT] Collateral Inquiry for Account={account}");
+            Console.WriteLine("  Responses will appear on the gateway console (collateral_stream).");
+            Console.ResetColor();
         }
     }
 }
