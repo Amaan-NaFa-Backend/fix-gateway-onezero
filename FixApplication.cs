@@ -20,9 +20,6 @@ namespace Jetfyx.FixGateway
         private SessionID? _tradeSessionID;
         private ConformanceLogger? _conformance;
 
-        // Track cancel OrigClOrdIDs for conformance 5.g/6.f verification
-        private readonly ConcurrentDictionary<string, string> _pendingCancels = new();
-
         public void OnCreate(SessionID sessionID)
         {
             try
@@ -131,19 +128,7 @@ namespace Jetfyx.FixGateway
         public void ProcessOrderRequest(JetFyxOrderRequest req)
         {
             Console.WriteLine($"[ROUTER] Processing: {req.RequestType.ToUpper()} | Symbol: {req.Symbol}");
-
-            switch (req.RequestType.ToUpper())
-            {
-                case "NEW":
-                    SendOrder(req);
-                    break;
-                case "CANCEL":
-                    CancelOrder(req);
-                    break;
-                default:
-                    SendOrder(req);
-                    break;
-            }
+            SendOrder(req);
         }
 
         // ====================================================================
@@ -197,6 +182,10 @@ namespace Jetfyx.FixGateway
             order.SetField(new OrderQty(req.Quantity));
             order.SetField(new QuickFix.Fields.TimeInForce(tif));
 
+            // Conformance 6.c: Tag 1 - Account / Taker Login ID
+            string account = !string.IsNullOrEmpty(req.Account) ? req.Account : "JETFYX";
+            order.SetField(new Account(account));
+
             if (ordType == OrdType.LIMIT && req.Price > 0) order.SetField(new Price(req.Price));
             if (ordType == OrdType.STOP && req.Price > 0) order.SetField(new StopPx(req.Price));
 
@@ -206,43 +195,6 @@ namespace Jetfyx.FixGateway
 
             Session.SendToTarget(order, _tradeSessionID);
             Console.WriteLine($"[SENT] {req.OrderType} {req.Side} {req.Symbol} Qty={req.Quantity} ID={req.ClOrdID}");
-        }
-
-        // ====================================================================
-        // ORDER CANCEL REQUEST (35=F)
-        // ====================================================================
-        public void CancelOrder(JetFyxOrderRequest req)
-        {
-            if (_tradeSessionID == null) return;
-
-            // Conformance 6.a: ClOrdID uniqueness for cancel request too
-            if (_db != null)
-            {
-                bool isNew = _db.SetAdd("clordid:history", req.ClOrdID);
-                long totalTracked = _db.SetLength("clordid:history");
-                _conformance?.Verify6a_ClOrdIDUnique(req.ClOrdID, isNew, totalTracked);
-
-                if (!isNew)
-                {
-                    Console.WriteLine($"[CONFORMANCE FAIL] Duplicate cancel ClOrdID: {req.ClOrdID}");
-                    return;
-                }
-            }
-
-            // Conformance 6.f: Track OrigClOrdID -> cancel ClOrdID mapping
-            _pendingCancels[req.ClOrdID] = req.OrigClOrdID;
-            Console.WriteLine($"[CONFORMANCE 6.f] Cancel: OrigClOrdID={req.OrigClOrdID} -> ClOrdID={req.ClOrdID}");
-
-            var cancelReq = new OrderCancelRequest(
-                new OrigClOrdID(req.OrigClOrdID),
-                new ClOrdID(req.ClOrdID),
-                new Symbol(req.Symbol),
-                new Side(req.Side == "Buy" ? Side.BUY : Side.SELL),
-                new TransactTime(DateTime.UtcNow)
-            );
-            cancelReq.SetField(new OrderQty(req.Quantity));
-            Session.SendToTarget(cancelReq, _tradeSessionID);
-            Console.WriteLine($"[SENT] CANCEL for OrigClOrdID={req.OrigClOrdID} CancelID={req.ClOrdID}");
         }
 
         // ====================================================================
@@ -362,15 +314,6 @@ namespace Jetfyx.FixGateway
 
                 if (report.ExecTypeRaw == ExecType.REJECTED)
                     _conformance?.Verify5f_Rejected(report);
-
-                if (report.ExecTypeRaw == ExecType.CANCELED)
-                {
-                    // Look up the expected OrigClOrdID from our pending cancels
-                    string expectedOrigClOrdID = "";
-                    if (_pendingCancels.TryRemove(report.ClOrdID, out var origId))
-                        expectedOrigClOrdID = origId;
-                    _conformance?.Verify5g_Cancelled(report, expectedOrigClOrdID);
-                }
             }
             catch (Exception ex) { Console.WriteLine($"[ERROR] ExecutionReport: {ex.Message}"); }
         }

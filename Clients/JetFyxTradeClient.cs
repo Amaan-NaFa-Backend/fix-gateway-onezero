@@ -23,6 +23,9 @@ namespace JetFyxClient
         public decimal Price { get; set; } = 0;
         public string TimeInForce { get; set; } = "FOK";
 
+        // Tag 1: Account / Taker Login ID (Conformance 6.c)
+        public string Account { get; set; } = "JETFYX";
+
         public string OrigClOrdID { get; set; } = "";
         public string RequestType { get; set; } = "New";
     }
@@ -97,6 +100,9 @@ namespace JetFyxClient
         private static decimal TotalPnL = 0m;
         private static List<(TrackedOrder Original, decimal ExitPrice, decimal PnL)> ClosedTrades = new List<(TrackedOrder, decimal, decimal)>();
 
+        // Tag 1: Current Trader Account ID (Conformance 6.c)
+        private static string CurrentAccount = "JETFYX";
+
         // ====================================================================
         // CONTRACT SIZES
         // ====================================================================
@@ -163,9 +169,8 @@ namespace JetFyxClient
                     Console.WriteLine("[2] SELL   - Open Short Position");
                     Console.WriteLine("[3] CLOSE  - Close an Existing Position");
                     Console.WriteLine("[4] VIEW   - View Open Positions");
-                    Console.WriteLine("[5] CANCEL - Cancel Pending Order (5.g)");
-                    Console.WriteLine("[6] POS    - Request Positions (8.a)");
-                    Console.WriteLine("[7] COLL   - Request Collateral (8.b)");
+                    Console.WriteLine("[5] POS    - Request Positions (8.a)");
+                    Console.WriteLine("[6] COLL   - Request Collateral (8.b)");
                     Console.WriteLine("[Q] Quit");
                     Console.WriteLine("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
                     Console.Write(" > ");
@@ -178,9 +183,8 @@ namespace JetFyxClient
                     else if (key == ConsoleKey.D2) await OpenPosition(db, "Sell");
                     else if (key == ConsoleKey.D3) await ClosePosition(db);
                     else if (key == ConsoleKey.D4) ViewOpenPositions();
-                    else if (key == ConsoleKey.D5) await CancelPendingOrder(db);
-                    else if (key == ConsoleKey.D6) await RequestPositions(db);
-                    else if (key == ConsoleKey.D7) await RequestCollateral(db);
+                    else if (key == ConsoleKey.D5) await RequestPositions(db);
+                    else if (key == ConsoleKey.D6) await RequestCollateral(db);
                 }
             }
             catch (Exception ex)
@@ -347,6 +351,11 @@ namespace JetFyxClient
             Console.WriteLine($"[CALC] {lots} Lots x {multiplier} = {units} Units");
             Console.ResetColor();
 
+            Console.Write($"Account ID [{CurrentAccount}]: ");
+            string? inputAccount = Console.ReadLine();
+            string account = string.IsNullOrWhiteSpace(inputAccount) ? CurrentAccount : inputAccount;
+            CurrentAccount = account; // Remember for next order
+
             var order = new JetFyxOrderRequest
             {
                 ClOrdID = Guid.NewGuid().ToString("N")[..8],
@@ -355,6 +364,7 @@ namespace JetFyxClient
                 Quantity = units,
                 OrderType = "Market",
                 TimeInForce = "FOK",
+                Account = account,
                 RequestType = "New"
             };
 
@@ -472,6 +482,7 @@ namespace JetFyxClient
                 Quantity = position.Quantity,        // Same quantity
                 OrderType = "Market",
                 TimeInForce = "FOK",
+                Account = CurrentAccount,            // Use current account
                 RequestType = "New"                  // Still a NEW order (not cancel)
             };
 
@@ -500,82 +511,6 @@ namespace JetFyxClient
                 Console.WriteLine($"\n[ERROR] {ex.Message}");
                 Console.ResetColor();
             }
-        }
-
-        // ========================================================================
-        // CANCEL PENDING ORDER - Conformance 5.g
-        // ========================================================================
-        static async Task CancelPendingOrder(IDatabase db)
-        {
-            var pendingList = PendingOrders.ToList();
-
-            if (pendingList.Count == 0)
-            {
-                // Allow manual cancel by ClOrdID
-                Console.Write("\nEnter ClOrdID to cancel: ");
-                string? clOrdID = Console.ReadLine();
-                if (string.IsNullOrWhiteSpace(clOrdID)) return;
-
-                Console.Write("Symbol: ");
-                string? symbol = Console.ReadLine();
-                if (string.IsNullOrWhiteSpace(symbol)) return;
-
-                Console.Write("Side (Buy/Sell): ");
-                string? side = Console.ReadLine();
-                if (string.IsNullOrWhiteSpace(side)) return;
-
-                Console.Write("Quantity (units): ");
-                string? qtyInput = Console.ReadLine();
-                if (!decimal.TryParse(qtyInput, out decimal qty)) return;
-
-                var cancelReq = new JetFyxOrderRequest
-                {
-                    ClOrdID = Guid.NewGuid().ToString("N")[..8],
-                    OrigClOrdID = clOrdID,
-                    Symbol = symbol.ToUpper(),
-                    Side = side,
-                    Quantity = qty,
-                    RequestType = "Cancel"
-                };
-
-                string json = JsonConvert.SerializeObject(cancelReq);
-                await db.StreamAddAsync("trades:requests", "order", json);
-
-                Console.ForegroundColor = ConsoleColor.Yellow;
-                Console.WriteLine($"[CANCEL SENT] OrigClOrdID={clOrdID} CancelID={cancelReq.ClOrdID}");
-                Console.ResetColor();
-                return;
-            }
-
-            Console.WriteLine("\n━━━ PENDING ORDERS ━━━");
-            int i = 1;
-            foreach (var kv in pendingList)
-            {
-                Console.WriteLine($"  [{i}] ClOrdID={kv.Key} | {kv.Value.Side} {kv.Value.Quantity} {kv.Value.Symbol}");
-                i++;
-            }
-
-            Console.Write("Select # to cancel: ");
-            string? input = Console.ReadLine();
-            if (!int.TryParse(input, out int num) || num < 1 || num > pendingList.Count) return;
-
-            var selected = pendingList[num - 1];
-            var cancel = new JetFyxOrderRequest
-            {
-                ClOrdID = Guid.NewGuid().ToString("N")[..8],
-                OrigClOrdID = selected.Key,
-                Symbol = selected.Value.Symbol,
-                Side = selected.Value.Side,
-                Quantity = selected.Value.Quantity,
-                RequestType = "Cancel"
-            };
-
-            string cancelJson = JsonConvert.SerializeObject(cancel);
-            await db.StreamAddAsync("trades:requests", "order", cancelJson);
-
-            Console.ForegroundColor = ConsoleColor.Yellow;
-            Console.WriteLine($"[CANCEL SENT] OrigClOrdID={selected.Key} CancelID={cancel.ClOrdID}");
-            Console.ResetColor();
         }
 
         // ========================================================================

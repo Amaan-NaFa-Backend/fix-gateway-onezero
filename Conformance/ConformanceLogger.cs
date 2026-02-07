@@ -121,23 +121,6 @@ namespace Jetfyx.FixGateway.Conformance
         }
 
         // ====================================================================
-        // 5.g / 6.f - Cancelled with OrigClOrdID verification
-        // ====================================================================
-        public void Verify5g_Cancelled(ExecutionReportData report, string expectedOrigClOrdID)
-        {
-            bool execTypeOk = report.ExecTypeRaw == '4';
-            bool ordStatusOk = report.OrdStatusRaw == '4';
-            bool origMatches = !string.IsNullOrEmpty(expectedOrigClOrdID)
-                && report.OrigClOrdID == expectedOrigClOrdID;
-
-            bool passed = execTypeOk && ordStatusOk && origMatches;
-
-            LogTest("5.g/6.f", "Cancel ER with OrigClOrdID", passed,
-                $"ExecType={report.ExecTypeRaw} OrdStatus={report.OrdStatusRaw} " +
-                $"OrigClOrdID={report.OrigClOrdID}(expect={expectedOrigClOrdID})");
-        }
-
-        // ====================================================================
         // 6.a - ClOrdID unique across sessions
         // ====================================================================
         public void Verify6a_ClOrdIDUnique(string clOrdID, bool isUnique, long totalInSet)

@@ -17,6 +17,10 @@ namespace Jetfyx.FixGateway.Models
         // Time in Force: "FOK", "GTC"
         public string TimeInForce { get; set; } = "FOK";
         
+        // Tag 1: Account / Taker Login ID (Conformance 6.c)
+        // Identifies which trader is placing the order (e.g., "trader_1", "trader_2")
+        public string Account { get; set; } = "JETFYX";
+        
         // For modifying existing orders
         public string OrigClOrdID { get; set; } = "";  // Original order ID to modify/cancel
         public string RequestType { get; set; } = "New"; // "New" or "Cancel"
