@@ -1,2 +1,6 @@
 [2026-02-06 11:54:34.491] [PASS] 9.a: CollInquiryID in Ack | CollInquiryID=COLL_a4aa67e5cfbd TotalExpected=0
 [2026-02-06 12:02:44.613] [PASS] 9.a: CollInquiryID in Ack | CollInquiryID=COLL_07ac46a21427 TotalExpected=0
+[2026-02-07 06:18:35.783] [PASS] 6.a: ClOrdID unique across sessions | ClOrdID=cae5c328 Unique=True TotalTracked=4
+[2026-02-07 06:18:35.792] [PASS] 6.b: NewOrderSingle required fields | ClOrdID=cae5c328 Symbol=EURUSD Side=1 OrderQty=120000.0 TIF=4(expect=4/FOK) OrdType=1(expect=1/Market)
+[2026-02-07 06:18:36.057] [PASS] 5.a: NewOrderSingle -> PendingNew ER | ExecType=A(expect=A) OrdStatus=A(expect=A) ClOrdID=cae5c328
+[2026-02-07 06:18:36.059] [PASS] 5.b/6.d: Filled ER trade economics | ExecType=F OrdStatus=2 Symbol=EURUSD Side=1 OrderQty=120000 LastPx=1.12357 CumQty=120000 OrdType=1 TIF=4
