@@ -1,53 +1,44 @@
 using QuickFix;
 using QuickFix.Fields;
 using System;
-using QuickFix.FIX44; 
+using System.Globalization;
+using System.Collections.Concurrent;
+using QuickFix.FIX44;
 using StackExchange.Redis;
 using Newtonsoft.Json;
 using Jetfyx.FixGateway.Models;
-using System.Collections.Concurrent;
+using Jetfyx.FixGateway.Conformance;
+using System.Collections.Generic;
 
 namespace Jetfyx.FixGateway
 {
-    // ====================================================================
-    // DATA MODEL: Synthetic Stop Protection (for Client-side SL/TP)
-    // ====================================================================
-    public class SyntheticProtection
-    {
-        public string OrigClOrdID { get; set; } = "";
-        public string Symbol { get; set; } = "";
-        public char OpenSide { get; set; }  // 'B' for Buy, 'S' for Sell
-        public decimal OpenQuantity { get; set; }
-        public decimal StopLoss { get; set; }
-        public decimal TakeProfit { get; set; }
-        public DateTime CreatedAt { get; set; }
-    }
-
     public class FixApplication : MessageCracker, IApplication
     {
         private ConnectionMultiplexer? _redis;
-        private ISubscriber? _pub;
+        private ISubscriber? _pub;   // For Quotes (Speed - Pub/Sub)
+        private IDatabase? _db;      // For Trades (Safety - Streams)
         private SessionID? _tradeSessionID;
-        
-        // ====================================================================
-        // SYNTHETIC STOP ENGINE: Thread-safe watchlist using ConcurrentDictionary
-        // Key: "Symbol:OrigClOrdID" for atomic add/remove operations
-        // ====================================================================
-        private readonly ConcurrentDictionary<string, SyntheticProtection> _watchListByOrderId = 
-            new ConcurrentDictionary<string, SyntheticProtection>();
-        
-        // Lock object for coordinating stop triggers (prevents double-execution)
-        private readonly object _stopTriggerLock = new object(); 
+        private ConformanceLogger? _conformance;
 
-        public void OnCreate(SessionID sessionID) 
-        { 
-            try 
+        public void OnCreate(SessionID sessionID)
+        {
+            try
             {
                 if (_redis == null || !_redis.IsConnected)
                 {
+                    // Connect to Redis
                     _redis = ConnectionMultiplexer.Connect("localhost,password=JetFyx2026,abortConnect=false");
+
+                    // 1. Get Subscriber for High-Speed Quotes (Radio)
                     _pub = _redis.GetSubscriber();
-                    Console.WriteLine("[REDIS] Connected successfully.");
+
+                    // 2. Get Database for Durable Trades (Mailbox)
+                    _db = _redis.GetDatabase();
+
+                    // 3. Initialize Conformance Logger
+                    _conformance = new ConformanceLogger(_db);
+
+                    Console.WriteLine("[REDIS] Connected successfully (PubSub + Streams + Conformance Ready).");
                 }
             }
             catch (Exception ex) { Console.WriteLine($"[REDIS ERROR] {ex.Message}"); }
@@ -56,14 +47,14 @@ namespace Jetfyx.FixGateway
         public void OnLogon(SessionID sessionID)
         {
             Console.WriteLine($"[FIX] LOGON SUCCESS: {sessionID}");
-            if (sessionID.SenderCompID.Contains("T")) 
+            if (sessionID.SenderCompID.Contains("T"))
             {
                 _tradeSessionID = sessionID;
-                Console.WriteLine("[TRADE] Ready for 5.a and 5.b.");
+                Console.WriteLine("[TRADE] Ready for conformance testing.");
             }
             else if (sessionID.SenderCompID == "Jetfyx_Q")
             {
-                // --- THE MASTER PRODUCTION LIST (ALL 64 SYMBOLS) ---
+                // --- THE MASTER PRODUCTION LIST (FIXED) ---
                 var symbolList = new List<string>
                 {
                     // 1. FX MAJORS
@@ -74,19 +65,19 @@ namespace Jetfyx.FixGateway
                     "EURAUD", "EURCAD", "EURCHF", "EURGBP", "EURJPY", "EURNZD", "GBPAUD",
                     "GBPCAD", "GBPCHF", "GBPJPY", "GBPNZD", "NZDCAD", "NZDCHF", "NZDJPY",
 
-                    // 3. FX EXOTICS
-                    "USDCZK", "USDDKK", "USDHKD", "USDHUF", "USDMXN", "USDNOK",
+                    // 3. FX EXOTICS (Removed Forbidden Symbols)
+                    "USDCZK", "USDDKK", "USDHKD", "USDHUF", /* "USDMXN", */ "USDNOK",
                     "USDPLN", "USDSGD", "USDSEK", "USDZAR",
 
                     // 4. METALS
                     "XAUUSD", "XAGUSD",
 
-                    // 5. ENERGIES (OIL)
-                    "WTI", "BRENT",
+                    // 5. ENERGIES (OIL) - REMOVED FORBIDDEN
+                    /* "WTI", "BRENT", */
 
                     // 6. INDICES
                     "AUS200", "ESP35", "FRA40", "GER30",
-                    "JP225", "UK100", "US30", 
+                    /* "JP225", */ "UK100", "US30",
                     "NAS100"
                 };
 
@@ -103,34 +94,29 @@ namespace Jetfyx.FixGateway
                     );
                     mdReq.SetField(new MDUpdateType(0));
 
-                    // Bid + Ask
                     var entryTypes = new MarketDataRequest.NoMDEntryTypesGroup();
-                    entryTypes.Set(new MDEntryType('0'));
+                    entryTypes.Set(new MDEntryType('0')); // Bid
                     mdReq.AddGroup(entryTypes);
-                    entryTypes.Set(new MDEntryType('1'));
+                    entryTypes.Set(new MDEntryType('1')); // Ask
                     mdReq.AddGroup(entryTypes);
 
-                    // Symbol
                     var symGroup = new MarketDataRequest.NoRelatedSymGroup();
                     symGroup.Set(new Symbol(symbol));
                     mdReq.AddGroup(symGroup);
 
-                    // Send
                     Session.SendToTarget(mdReq, sessionID);
-
-                    // 20ms delay is enough to prevent a network spike, but fast enough to finish in 1 second
-                    System.Threading.Thread.Sleep(20);
+                    System.Threading.Thread.Sleep(20); // Throttle
                 }
             }
         }
 
         public void OnLogout(SessionID sessionID) { Console.WriteLine($"[FIX] Logout: {sessionID}"); }
-        
-        public void ToAdmin(QuickFix.Message message, SessionID sessionID) 
+
+        public void ToAdmin(QuickFix.Message message, SessionID sessionID)
         {
             if (message.Header.GetString(Tags.MsgType) == MsgType.LOGON)
             {
-                message.SetField(new Password("j76ZE41Y")); 
+                message.SetField(new Password("j76ZE41Y"));
                 message.SetField(new ResetSeqNumFlag(true));
             }
         }
@@ -139,43 +125,37 @@ namespace Jetfyx.FixGateway
         public void ToApp(QuickFix.Message m, SessionID s) { }
         public void FromApp(QuickFix.Message m, SessionID s) { Crack(m, s); }
 
- 
-
         public void ProcessOrderRequest(JetFyxOrderRequest req)
         {
-            // [DEBUG] Print exactly what arrived
-            Console.WriteLine($"[ROUTER] Processing: {req.RequestType.ToUpper()} | Symbol: {req.Symbol} | SL: {req.StopLoss} | TP: {req.TakeProfit}");
-
-            switch (req.RequestType.ToUpper())
-            {
-                case "NEW":
-                    SendOrder(req);
-                    break;
-                case "MODIFYSLTP":
-                    SendBracketOrders(req);
-                    break;
-                case "CANCEL":
-                    CancelOrder(req);
-                    break;
-                default:
-                    Console.WriteLine($"[WARN] Unknown Request Type: {req.RequestType}");
-                    SendOrder(req);
-                    break;
-            }
+            Console.WriteLine($"[ROUTER] Processing: {req.RequestType.ToUpper()} | Symbol: {req.Symbol}");
+            SendOrder(req);
         }
 
         // ====================================================================
-        // TYPE A & B: SEND ENTRY ORDER (with optional bracket)
+        // TYPE A & B: SEND ENTRY ORDER
         // ====================================================================
         public void SendOrder(JetFyxOrderRequest req)
         {
-            if (_tradeSessionID == null) 
+            if (_tradeSessionID == null)
             {
                 Console.WriteLine("[ERROR] No Trade Session connected! Wait for LOGON.");
                 return;
             }
 
-            // Determine Order Type
+            // Conformance 6.a: Cross-session ClOrdID uniqueness via Redis Set
+            if (_db != null)
+            {
+                bool isNew = _db.SetAdd("clordid:history", req.ClOrdID);
+                long totalTracked = _db.SetLength("clordid:history");
+                _conformance?.Verify6a_ClOrdIDUnique(req.ClOrdID, isNew, totalTracked);
+
+                if (!isNew)
+                {
+                    Console.WriteLine($"[CONFORMANCE FAIL] Duplicate ClOrdID detected: {req.ClOrdID}");
+                    return;
+                }
+            }
+
             char ordType = req.OrderType.ToUpper() switch
             {
                 "MARKET" => OrdType.MARKET,
@@ -184,16 +164,13 @@ namespace Jetfyx.FixGateway
                 _ => OrdType.MARKET
             };
 
-            // Determine Time In Force
             char tif = req.TimeInForce.ToUpper() switch
             {
-                "IOC" => QuickFix.Fields.TimeInForce.IMMEDIATE_OR_CANCEL,
-                "GTC" => QuickFix.Fields.TimeInForce.GOOD_TILL_CANCEL,
                 "FOK" => QuickFix.Fields.TimeInForce.FILL_OR_KILL,
-                _ => QuickFix.Fields.TimeInForce.IMMEDIATE_OR_CANCEL
+                "GTC" => QuickFix.Fields.TimeInForce.GOOD_TILL_CANCEL,
+                _ => QuickFix.Fields.TimeInForce.FILL_OR_KILL
             };
 
-            // Build the order
             var order = new NewOrderSingle(
                 new ClOrdID(req.ClOrdID),
                 new Symbol(req.Symbol),
@@ -205,390 +182,428 @@ namespace Jetfyx.FixGateway
             order.SetField(new OrderQty(req.Quantity));
             order.SetField(new QuickFix.Fields.TimeInForce(tif));
 
-            // Add Price for Limit orders
-            if (ordType == OrdType.LIMIT && req.Price > 0)
-            {
-                order.SetField(new Price(req.Price));
-            }
+            // Conformance 6.c: Tag 1 - Account / Taker Login ID
+            string account = !string.IsNullOrEmpty(req.Account) ? req.Account : "JETFYX";
+            order.SetField(new Account(account));
 
-            // Add Stop Price for Stop orders
-            if (ordType == OrdType.STOP && req.Price > 0)
-            {
-                order.SetField(new StopPx(req.Price));
-            }
+            if (ordType == OrdType.LIMIT && req.Price > 0) order.SetField(new Price(req.Price));
+            if (ordType == OrdType.STOP && req.Price > 0) order.SetField(new StopPx(req.Price));
 
-            // Send Entry Order
+            // Conformance 6.b: Verify outbound NOS fields
+            char sideChar = req.Side == "Buy" ? Side.BUY : Side.SELL;
+            _conformance?.Verify6b_NewOrderFields(req.ClOrdID, req.Symbol, sideChar, req.Quantity, tif, ordType);
+
             Session.SendToTarget(order, _tradeSessionID);
             Console.WriteLine($"[SENT] {req.OrderType} {req.Side} {req.Symbol} Qty={req.Quantity} ID={req.ClOrdID}");
-
-            // ============================================================
-            // TYPE B: If SL/TP provided, send bracket orders immediately
-            // ============================================================
-            if (req.StopLoss > 0 || req.TakeProfit > 0)
-            {
-                Console.WriteLine($"[BRACKET] SL/TP provided, sending bracket orders...");
-                SendBracketOrders(req);
-            }
         }
 
         // ====================================================================
-        // SYNTHETIC STOP ENGINE: Add order to watchlist (Thread-Safe)
-        // Uses ConcurrentDictionary.TryAdd for atomic insertion
+        // EXECUTION REPORT HANDLER (35=8) - CONFORMANCE ENHANCED
         // ====================================================================
-        private void AddToWatchlist(JetFyxOrderRequest req)
-        {
-            if (req.StopLoss == 0 && req.TakeProfit == 0)
-            {
-                Console.WriteLine($"[WATCHDOG] Skipping {req.ClOrdID} - no SL/TP configured");
-                return;
-            }
-
-            string orderId = req.OrigClOrdID ?? req.ClOrdID;
-            string key = $"{req.Symbol}:{orderId}";
-            
-            var protection = new SyntheticProtection
-            {
-                OrigClOrdID = orderId,
-                Symbol = req.Symbol,
-                OpenSide = req.Side == "Buy" ? 'B' : 'S',
-                OpenQuantity = req.Quantity,
-                StopLoss = req.StopLoss,
-                TakeProfit = req.TakeProfit,
-                CreatedAt = DateTime.UtcNow
-            };
-
-            // Atomic add - returns false if key already exists (prevents duplicates)
-            if (_watchListByOrderId.TryAdd(key, protection))
-            {
-                Console.ForegroundColor = ConsoleColor.Yellow;
-                Console.WriteLine($"[WATCHDOG] ✓ Added {req.Symbol}: {req.Side} {req.Quantity} | SL={req.StopLoss} | TP={req.TakeProfit} | Key={key}");
-                Console.ResetColor();
-            }
-            else
-            {
-                // Key exists - update instead (for ModifySLTP scenario)
-                _watchListByOrderId[key] = protection;
-                Console.ForegroundColor = ConsoleColor.Cyan;
-                Console.WriteLine($"[WATCHDOG] ↻ Updated {req.Symbol}: SL={req.StopLoss} | TP={req.TakeProfit} | Key={key}");
-                Console.ResetColor();
-            }
-        }
-
-        // ====================================================================
-        // SYNTHETIC STOP ENGINE: Trigger close when SL/TP hit (Thread-Safe)
-        // Uses ConcurrentDictionary.TryRemove for atomic removal
-        // ====================================================================
-        private void CheckAndTriggerStops(string symbol, decimal bid, decimal ask)
-        {
-            // Get all orders for this symbol using LINQ filter on keys
-            // This is safe because ConcurrentDictionary allows concurrent enumeration
-            var ordersForSymbol = _watchListByOrderId
-                .Where(kvp => kvp.Value.Symbol == symbol)
-                .ToList();  // Snapshot to avoid modification during iteration
-
-            if (ordersForSymbol.Count == 0)
-                return;
-
-            foreach (var kvp in ordersForSymbol)
-            {
-                string key = kvp.Key;
-                var order = kvp.Value;
-                
-                bool triggerClosing = false;
-                string triggerReason = "";
-
-                // ================================================================
-                // LOGIC: Check if SL or TP is breached
-                // ================================================================
-                if (order.OpenSide == 'B') // BUY position
-                {
-                    // Stop Loss: If BID drops to SL level, close at market
-                    if (order.StopLoss > 0 && bid <= order.StopLoss)
-                    {
-                        triggerClosing = true;
-                        triggerReason = $"STOP LOSS triggered (Bid {bid} <= SL {order.StopLoss})";
-                    }
-                    // Take Profit: If BID rises to TP level, close at market
-                    else if (order.TakeProfit > 0 && bid >= order.TakeProfit)
-                    {
-                        triggerClosing = true;
-                        triggerReason = $"TAKE PROFIT triggered (Bid {bid} >= TP {order.TakeProfit})";
-                    }
-                }
-                else if (order.OpenSide == 'S') // SELL position
-                {
-                    // Stop Loss: If ASK rises to SL level, close at market
-                    if (order.StopLoss > 0 && ask >= order.StopLoss)
-                    {
-                        triggerClosing = true;
-                        triggerReason = $"STOP LOSS triggered (Ask {ask} >= SL {order.StopLoss})";
-                    }
-                    // Take Profit: If ASK drops to TP level, close at market
-                    else if (order.TakeProfit > 0 && ask <= order.TakeProfit)
-                    {
-                        triggerClosing = true;
-                        triggerReason = $"TAKE PROFIT triggered (Ask {ask} <= TP {order.TakeProfit})";
-                    }
-                }
-
-                // ================================================================
-                // ACTION: Atomic remove-then-execute to prevent double-triggers
-                // ================================================================
-                if (triggerClosing)
-                {
-                    // TryRemove returns true only if THIS thread removed the key
-                    // This prevents multiple price ticks from triggering the same stop
-                    if (_watchListByOrderId.TryRemove(key, out var removedOrder))
-                    {
-                        Console.ForegroundColor = ConsoleColor.Red;
-                        Console.WriteLine($"[WATCHDOG] {triggerReason} - Sending CLOSE order for {removedOrder.OrigClOrdID}");
-                        Console.ResetColor();
-
-                        // Send market close order (opposite side)
-                        var closeOrder = new JetFyxOrderRequest
-                        {
-                            ClOrdID = "CLOSE_" + removedOrder.OrigClOrdID + "_" + DateTime.Now.Ticks,
-                            OrigClOrdID = removedOrder.OrigClOrdID,
-                            Symbol = removedOrder.Symbol,
-                            Side = removedOrder.OpenSide == 'B' ? "Sell" : "Buy",  // Opposite of entry
-                            Quantity = removedOrder.OpenQuantity,
-                            OrderType = "MARKET",
-                            TimeInForce = "IOC",
-                            Price = 0,
-                            StopLoss = 0,
-                            TakeProfit = 0,
-                            RequestType = "NEW"
-                        };
-
-                        SendOrder(closeOrder);
-                        
-                        Console.ForegroundColor = ConsoleColor.Magenta;
-                        Console.WriteLine($"[WATCHDOG] ✗ Removed {key} from watchlist (triggered)");
-                        Console.ResetColor();
-                    }
-                    // If TryRemove returns false, another thread already triggered this stop
-                }
-            }
-        }
-        
-        /// <summary>
-        /// Remove an order from the watchlist (e.g., when manually cancelled)
-        /// </summary>
-        public bool RemoveFromWatchlist(string symbol, string origClOrdId)
-        {
-            string key = $"{symbol}:{origClOrdId}";
-            if (_watchListByOrderId.TryRemove(key, out _))
-            {
-                Console.WriteLine($"[WATCHDOG] ✗ Manually removed {key} from watchlist");
-                return true;
-            }
-            return false;
-        }
-        
-        /// <summary>
-        /// Get current watchlist count for monitoring
-        /// </summary>
-        public int GetWatchlistCount() => _watchListByOrderId.Count;
-        
-        /// <summary>
-        /// Get all watched orders for a symbol (for debugging)
-        /// </summary>
-        public IEnumerable<SyntheticProtection> GetWatchedOrdersForSymbol(string symbol)
-        {
-            return _watchListByOrderId
-                .Where(kvp => kvp.Value.Symbol == symbol)
-                .Select(kvp => kvp.Value)
-                .ToList();
-        }
-
-        // ====================================================================
-        // SYNTHETIC STOP ENGINE: Register SL/TP for client-side monitoring
-        // ====================================================================
-        public void SendBracketOrders(JetFyxOrderRequest req)
-        {
-            Console.WriteLine($"[WATCHDOG] Registering {req.Symbol} for synthetic SL/TP protection...");
-            
-            // ================================================================
-            // IMPORTANT: OneZero does NOT support STOP orders via FIX.
-            // We use CLIENT-SIDE monitoring instead (Synthetic Stop Engine).
-            // The watchdog monitors live prices and sends Market close orders
-            // when SL or TP thresholds are breached.
-            // ================================================================
-            AddToWatchlist(req);
-            
-            Console.WriteLine($"[WATCHDOG] ✓ Protection activated for {req.Symbol} | SL={req.StopLoss} | TP={req.TakeProfit}");
-        }
-
-
-
-
-        
-
-        // ====================================================================
-        // CANCEL ORDER
-        // ====================================================================
-        public void CancelOrder(JetFyxOrderRequest req)
-        {
-            if (_tradeSessionID == null) 
-            {
-                Console.WriteLine("[ERROR] No Trade Session connected!");
-                return;
-            }
-
-            var cancelReq = new OrderCancelRequest(
-                new OrigClOrdID(req.OrigClOrdID),
-                new ClOrdID(req.ClOrdID),
-                new Symbol(req.Symbol),
-                new Side(req.Side == "Buy" ? Side.BUY : Side.SELL),
-                new TransactTime(DateTime.UtcNow)
-            );
-
-            cancelReq.SetField(new OrderQty(req.Quantity));
-
-            Session.SendToTarget(cancelReq, _tradeSessionID);
-            Console.WriteLine($"[CANCEL SENT] {req.Symbol} OrigID={req.OrigClOrdID}");
-        }
-
         public void OnMessage(ExecutionReport msg, SessionID sessionID)
         {
             try
             {
                 char ordStatus = msg.OrdStatus.Value;
-                string statusText = "Unknown";
-                string extraInfo = "";
+                char execType = msg.ExecType.Value;
 
-                // --- TEST CASE 5.a: PENDING NEW ---
-                if (ordStatus == OrdStatus.PENDING_NEW) 
+                string statusText = ordStatus switch
                 {
-                    statusText = "PendingNew"; 
-                    Console.ForegroundColor = ConsoleColor.Cyan;
-                    Console.WriteLine($"[5.a PASSED] PENDING NEW received for {msg.ClOrdID}");
-                }
-                // --- TEST CASE 5.b: FILLED ---
-                else if (ordStatus == OrdStatus.FILLED) 
+                    OrdStatus.PENDING_NEW => "PendingNew",
+                    OrdStatus.NEW => "New",
+                    OrdStatus.FILLED => "Filled",
+                    OrdStatus.PARTIALLY_FILLED => "PartialFill",
+                    OrdStatus.REJECTED => "Rejected",
+                    OrdStatus.CANCELED => "Cancelled",
+                    _ => $"Other({ordStatus})"
+                };
+
+                string execTypeText = execType switch
                 {
-                    statusText = "Filled";
-                    Console.ForegroundColor = ConsoleColor.Green;
-                    Console.WriteLine($"[5.b PASSED] FILLED received! Price: {msg.AvgPx} for {msg.ClOrdID}");
-                }
-                // --- NEW: CATCH REJECTIONS ---
-                else if (ordStatus == OrdStatus.REJECTED)
+                    ExecType.PENDING_NEW => "PendingNew",
+                    ExecType.NEW => "New",
+                    ExecType.TRADE => "Trade",
+                    ExecType.REJECTED => "Rejected",
+                    ExecType.CANCELED => "Canceled",
+                    _ => $"Other({execType})"
+                };
+
+                // Build full conformance report
+                var report = new ExecutionReportData
                 {
-                    statusText = "Rejected";
-                    extraInfo = msg.IsSetText() ? msg.Text.Value : "No Reason";
-                    Console.ForegroundColor = ConsoleColor.Red;
-                    Console.WriteLine($"[REJECTED] The Bank rejected the trade! Reason: {extraInfo}");
+                    ClOrdID = msg.ClOrdID.Value,
+                    OrderID = msg.IsSetOrderID() ? msg.OrderID.Value : "",
+                    Status = statusText,
+                    ExecType = execTypeText,
+                    ExecTypeRaw = execType,
+                    OrdStatusRaw = ordStatus,
+                    AvgPx = msg.IsSetAvgPx() ? msg.AvgPx.Value : 0,
+                    Reason = msg.IsSetText() ? msg.Text.Value : "",
+                    Timestamp = DateTime.UtcNow,
+
+                    // Trade economics
+                    Symbol = msg.IsSetSymbol() ? msg.Symbol.Value : "",
+                    Side = msg.IsSetSide() ? (msg.Side.Value == QuickFix.Fields.Side.BUY ? "Buy" : "Sell") : "",
+                    SideRaw = msg.IsSetSide() ? msg.Side.Value : ' ',
+                    OrderQty = msg.IsSetOrderQty() ? msg.OrderQty.Value : 0,
+                    LastPx = msg.IsSetLastPx() ? msg.LastPx.Value : 0,
+                    LastQty = msg.IsSetLastQty() ? msg.LastQty.Value : 0,
+                    CumQty = msg.IsSetCumQty() ? msg.CumQty.Value : 0,
+                    LeavesQty = msg.IsSetLeavesQty() ? msg.LeavesQty.Value : 0,
+
+                    // Order classification
+                    OrdType = msg.IsSetOrdType() ? (msg.OrdType.Value switch
+                    {
+                        QuickFix.Fields.OrdType.MARKET => "Market",
+                        QuickFix.Fields.OrdType.LIMIT => "Limit",
+                        QuickFix.Fields.OrdType.STOP => "Stop",
+                        _ => $"Other({msg.OrdType.Value})"
+                    }) : "",
+                    OrdTypeRaw = msg.IsSetOrdType() ? msg.OrdType.Value : ' ',
+                    TimeInForce = msg.IsSetTimeInForce() ? (msg.TimeInForce.Value switch
+                    {
+                        QuickFix.Fields.TimeInForce.FILL_OR_KILL => "FOK",
+                        QuickFix.Fields.TimeInForce.GOOD_TILL_CANCEL => "GTC",
+                        QuickFix.Fields.TimeInForce.IMMEDIATE_OR_CANCEL => "IOC",
+                        _ => $"Other({msg.TimeInForce.Value})"
+                    }) : "",
+                    TimeInForceRaw = msg.IsSetTimeInForce() ? msg.TimeInForce.Value : ' ',
+
+                    // Reject info
+                    OrdRejReason = msg.IsSetField(103) ? msg.GetInt(103) : -1,
+
+                    // IDs
+                    ExecID = msg.IsSetExecID() ? msg.ExecID.Value : "",
+                    OrigClOrdID = msg.IsSetOrigClOrdID() ? msg.OrigClOrdID.Value : ""
+                };
+
+                // Map reject reason code
+                if (report.OrdRejReason >= 0)
+                {
+                    report.OrdRejReasonText = report.OrdRejReason switch
+                    {
+                        0 => "Broker option",
+                        1 => "Unknown symbol",
+                        2 => "Exchange closed",
+                        3 => "Order exceeds limit",
+                        5 => "Unknown order",
+                        6 => "Duplicate order",
+                        99 => "Other",
+                        _ => $"Code({report.OrdRejReason})"
+                    };
                 }
-                // --- NEW: CATCH ANYTHING ELSE ---
+
+                string json = JsonConvert.SerializeObject(report);
+
+                if (_db != null)
+                {
+                    _db.StreamAdd("trade_stream", "json", json);
+                    Console.WriteLine($"[STREAM SAVED] {execTypeText}/{statusText} for {msg.ClOrdID}");
+                }
                 else
                 {
-                    statusText = "Other";
-                    Console.ForegroundColor = ConsoleColor.Yellow;
-                    Console.WriteLine($"[STATUS UPDATE] OrdStatus: {ordStatus} (See FIX Specs for details)");
+                    Console.WriteLine("[ERROR] Redis DB not connected! Trade NOT saved!");
                 }
-                
-                Console.ResetColor();
 
-                var update = new 
-                { 
-                    ClOrdID = msg.ClOrdID.Value, 
-                    Status = statusText,
-                    Price = msg.IsSetAvgPx() ? msg.AvgPx.Value : 0,
-                    Reason = extraInfo
-                };
-                
-                if (_pub != null)
-                {
-                    string json = JsonConvert.SerializeObject(update);
-                    _pub.PublishAsync(RedisChannel.Literal("trade_stream"), json);
-                }
+                // Conformance verification
+                if (report.ExecTypeRaw == ExecType.PENDING_NEW)
+                    _conformance?.Verify5a_PendingNew(report);
+
+                if (report.ExecTypeRaw == ExecType.TRADE && report.OrdStatusRaw == OrdStatus.FILLED)
+                    _conformance?.Verify5b_Filled(report);
+
+                if (report.ExecTypeRaw == ExecType.REJECTED)
+                    _conformance?.Verify5f_Rejected(report);
             }
-            catch (Exception ex) { Console.WriteLine($"[ERROR] {ex.Message}"); }
+            catch (Exception ex) { Console.WriteLine($"[ERROR] ExecutionReport: {ex.Message}"); }
         }
 
         // ====================================================================
-        // MARKET DATA HANDLERS
+        // REQUEST FOR POSITIONS (35=AN) - CONFORMANCE 8.a
+        // ====================================================================
+        public void SendRequestForPositions(string account)
+        {
+            if (_tradeSessionID == null)
+            {
+                Console.WriteLine("[ERROR] No Trade Session connected!");
+                return;
+            }
+
+            string posReqID = "POS_" + Guid.NewGuid().ToString("N")[..12];
+
+            var req = new RequestForPositions();
+            req.SetField(new PosReqID(posReqID));
+            req.SetField(new PosReqType(PosReqType.POSITIONS));
+            req.SetField(new Account(account));
+            req.SetField(new AccountType(AccountType.ACCOUNT_IS_CARRIED_ON_CUSTOMER_SIDE_OF_BOOKS));
+            req.SetField(new ClearingBusinessDate(DateTime.UtcNow.ToString("yyyyMMdd")));
+            req.SetField(new TransactTime(DateTime.UtcNow));
+            req.SetField(new SubscriptionRequestType('0')); // Snapshot
+
+            var partyGroup = new RequestForPositions.NoPartyIDsGroup();
+            partyGroup.SetField(new PartyID(account));
+            partyGroup.SetField(new PartyIDSource(PartyIDSource.PROPRIETARY_CUSTOM_CODE));
+            partyGroup.SetField(new PartyRole(PartyRole.CLIENT_ID));
+            req.AddGroup(partyGroup);
+
+            Session.SendToTarget(req, _tradeSessionID);
+            Console.WriteLine($"[SENT] RequestForPositions PosReqID={posReqID} Account={account}");
+        }
+
+        // ====================================================================
+        // REQUEST FOR POSITIONS ACK (35=AO)
+        // ====================================================================
+        public void OnMessage(RequestForPositionsAck msg, SessionID sessionID)
+        {
+            try
+            {
+                string posReqID = msg.IsSetPosReqID() ? msg.PosReqID.Value : "";
+                int posReqResult = msg.PosReqResult.Value;
+                int totalReports = msg.IsSetTotalNumPosReports() ? msg.TotalNumPosReports.Value : 0;
+
+                var data = new PositionReportData
+                {
+                    MessageType = "Ack",
+                    PosReqID = posReqID,
+                    PosReqResult = posReqResult,
+                    TotalNumPosReports = totalReports,
+                    Account = msg.IsSetAccount() ? msg.Account.Value : "",
+                    Timestamp = DateTime.UtcNow
+                };
+
+                string json = JsonConvert.SerializeObject(data);
+                if (_db != null)
+                    _db.StreamAdd("position_stream", "json", json);
+
+                _conformance?.TrackPositionAck(posReqID, totalReports);
+                Console.WriteLine($"[CONFORMANCE 8.a] PosReqAck: PosReqID={posReqID} Result={posReqResult} TotalReports={totalReports}");
+            }
+            catch (Exception ex) { Console.WriteLine($"[ERROR] PosReqAck: {ex.Message}"); }
+        }
+
+        // ====================================================================
+        // POSITION REPORT (35=AP)
+        // ====================================================================
+        public void OnMessage(PositionReport msg, SessionID sessionID)
+        {
+            try
+            {
+                string posReqID = msg.IsSetPosReqID() ? msg.PosReqID.Value : "";
+                int totalReports = msg.IsSetTotalNumPosReports() ? msg.TotalNumPosReports.Value : 0;
+
+                // Extract PartyID from Parties group
+                string partyID = "";
+                if (msg.IsSetField(Tags.NoPartyIDs))
+                {
+                    var partyGroup = new PositionReport.NoPartyIDsGroup();
+                    msg.GetGroup(1, partyGroup);
+                    partyID = partyGroup.IsSetPartyID() ? partyGroup.PartyID.Value : "";
+                }
+
+                // Extract position quantities
+                decimal longQty = 0, shortQty = 0;
+                if (msg.IsSetField(Tags.NoPositions))
+                {
+                    int posCount = msg.GetInt(Tags.NoPositions);
+                    var posGroup = new PositionReport.NoPositionsGroup();
+                    for (int i = 1; i <= posCount; i++)
+                    {
+                        msg.GetGroup(i, posGroup);
+                        if (posGroup.IsSetLongQty()) longQty += posGroup.LongQty.Value;
+                        if (posGroup.IsSetShortQty()) shortQty += posGroup.ShortQty.Value;
+                    }
+                }
+
+                var data = new PositionReportData
+                {
+                    MessageType = "Report",
+                    PosReqID = posReqID,
+                    PosMaintRptID = msg.PosMaintRptID.Value,
+                    TotalNumPosReports = totalReports,
+                    PosReqResult = msg.PosReqResult.Value,
+                    Account = msg.IsSetAccount() ? msg.Account.Value : "",
+                    Symbol = msg.IsSetSymbol() ? msg.Symbol.Value : "",
+                    PartyID = partyID,
+                    SettlPrice = msg.IsSetSettlPrice() ? msg.SettlPrice.Value : 0,
+                    LongQty = longQty,
+                    ShortQty = shortQty,
+                    Text = msg.IsSetText() ? msg.Text.Value : "",
+                    Timestamp = DateTime.UtcNow
+                };
+
+                string json = JsonConvert.SerializeObject(data);
+                if (_db != null)
+                    _db.StreamAdd("position_stream", "json", json);
+
+                _conformance?.TrackPositionReport(posReqID, data.Symbol, partyID);
+                Console.WriteLine($"[CONFORMANCE 9] PositionReport: PosReqID={posReqID} Symbol={data.Symbol} " +
+                    $"PartyID={partyID} Long={longQty} Short={shortQty}");
+            }
+            catch (Exception ex) { Console.WriteLine($"[ERROR] PositionReport: {ex.Message}"); }
+        }
+
+        // ====================================================================
+        // COLLATERAL INQUIRY (35=BB) - CONFORMANCE 8.b
+        // ====================================================================
+        public void SendCollateralInquiry(string account)
+        {
+            if (_tradeSessionID == null)
+            {
+                Console.WriteLine("[ERROR] No Trade Session connected!");
+                return;
+            }
+
+            string collInqID = "COLL_" + Guid.NewGuid().ToString("N")[..12];
+
+            var inquiry = new CollateralInquiry();
+            inquiry.SetField(new CollInquiryID(collInqID));
+            inquiry.SetField(new SubscriptionRequestType('0')); // Snapshot
+            inquiry.SetField(new Account(account));
+
+            Session.SendToTarget(inquiry, _tradeSessionID);
+            Console.WriteLine($"[SENT] CollateralInquiry CollInquiryID={collInqID} Account={account}");
+        }
+
+        // ====================================================================
+        // COLLATERAL INQUIRY ACK (35=BG)
+        // ====================================================================
+        public void OnMessage(CollateralInquiryAck msg, SessionID sessionID)
+        {
+            try
+            {
+                string collInqID = msg.CollInquiryID.Value;
+                int status = msg.CollInquiryStatus.Value;
+                int totalReports = msg.IsSetTotNumReports() ? msg.TotNumReports.Value : 0;
+
+                var data = new CollateralReportData
+                {
+                    MessageType = "Ack",
+                    CollInquiryID = collInqID,
+                    TotNumReports = totalReports,
+                    Timestamp = DateTime.UtcNow
+                };
+
+                string json = JsonConvert.SerializeObject(data);
+                if (_db != null)
+                    _db.StreamAdd("collateral_stream", "json", json);
+
+                _conformance?.TrackCollateralAck(collInqID, totalReports);
+                Console.WriteLine($"[CONFORMANCE 8.b] CollInqAck: ID={collInqID} Status={status} TotalReports={totalReports}");
+            }
+            catch (Exception ex) { Console.WriteLine($"[ERROR] CollInqAck: {ex.Message}"); }
+        }
+
+        // ====================================================================
+        // COLLATERAL REPORT (35=BA) - WITH CUSTOM TAGS 8880/8881/8882
+        // ====================================================================
+        public void OnMessage(CollateralReport msg, SessionID sessionID)
+        {
+            try
+            {
+                string collInqID = msg.IsSetCollInquiryID() ? msg.CollInquiryID.Value : "";
+                string collRptID = msg.CollRptID.Value;
+                int totNumReports = msg.IsSetTotNumReports() ? msg.TotNumReports.Value : 0;
+
+                // Standard fields
+                string currency = msg.IsSetCurrency() ? msg.Currency.Value : "";
+                decimal quantity = msg.IsSetQuantity() ? msg.Quantity.Value : 0;
+                string account = msg.IsSetAccount() ? msg.Account.Value : "";
+
+                // Extract PartyID
+                string partyID = "";
+                if (msg.IsSetField(Tags.NoPartyIDs))
+                {
+                    var partyGroup = new CollateralReport.NoPartyIDsGroup();
+                    msg.GetGroup(1, partyGroup);
+                    partyID = partyGroup.IsSetPartyID() ? partyGroup.PartyID.Value : "";
+                }
+
+                // Custom oneZero tags - raw field access (ValidateUserDefinedFields=N in trade.cfg)
+                string ozAccountCurrency = msg.IsSetField(8880) ? msg.GetString(8880) : "";
+                decimal ozAccountBalance = msg.IsSetField(8881)
+                    ? decimal.Parse(msg.GetString(8881), CultureInfo.InvariantCulture) : 0;
+                decimal ozMarginUtil = msg.IsSetField(8882)
+                    ? decimal.Parse(msg.GetString(8882), CultureInfo.InvariantCulture) : 0;
+
+                var data = new CollateralReportData
+                {
+                    MessageType = "Report",
+                    CollInquiryID = collInqID,
+                    CollRptID = collRptID,
+                    TotNumReports = totNumReports,
+                    CollStatus = msg.CollStatus.Value,
+                    Currency = currency,
+                    Quantity = quantity,
+                    PartyID = partyID,
+                    Account = account,
+                    OZAccountCurrency = ozAccountCurrency,
+                    OZAccountBalance = ozAccountBalance,
+                    OZMarginUtilizationPercentage = ozMarginUtil,
+                    Text = msg.IsSetText() ? msg.Text.Value : "",
+                    Timestamp = DateTime.UtcNow
+                };
+
+                string json = JsonConvert.SerializeObject(data);
+                if (_db != null)
+                    _db.StreamAdd("collateral_stream", "json", json);
+
+                _conformance?.TrackCollateralReport(collInqID, data);
+                Console.WriteLine($"[CONFORMANCE 9] CollateralReport: CollInqID={collInqID} Currency={currency} " +
+                    $"Balance={ozAccountBalance} MarginUtil={ozMarginUtil}% PartyID={partyID}");
+            }
+            catch (Exception ex) { Console.WriteLine($"[ERROR] CollReport: {ex.Message}"); }
+        }
+
+        // ====================================================================
+        // MARKET DATA HANDLER (KEEPS USING PUB/SUB FOR SPEED)
         // ====================================================================
         public void OnMessage(MarketDataSnapshotFullRefresh msg, SessionID sessionID)
         {
             try
             {
                 string symbol = msg.Symbol.Value;
-                
-                // Variables to hold the data
-                decimal bid = 0;
-                decimal ask = 0;
-                decimal bidVol = 0;
-                decimal askVol = 0;
+                decimal bid = 0, ask = 0;
 
-                // --- 1. EXTRACT DATA (Safely Loop through Group) ---
                 int entryCount = msg.NoMDEntries.Value;
                 var group = new QuickFix.FIX44.MarketDataSnapshotFullRefresh.NoMDEntriesGroup();
 
                 for (int i = 1; i <= entryCount; i++)
                 {
-                    msg.GetGroup(i, group); // Get the specific entry
-                    
-                    // Check Entry Type: '0'=Bid, '1'=Ask
+                    msg.GetGroup(i, group);
                     char type = group.MDEntryType.Value;
-
-                    if (type == '0') // BID
+                    if (type == '0')
                     {
-                        bid = group.MDEntryPx.Value;
-                        if (group.IsSetMDEntrySize()) 
-                            bidVol = group.MDEntrySize.Value;
+                        bid = group.MDEntryPx.Value; // Bid
                     }
-                    else if (type == '1') // ASK
+                    else if (type == '1')
                     {
-                        ask = group.MDEntryPx.Value;
-                        if (group.IsSetMDEntrySize()) 
-                            askVol = group.MDEntrySize.Value;
+                        ask = group.MDEntryPx.Value; // Ask
                     }
                 }
 
-                // --- 2. SYNTHETIC STOP ENGINE: Check watched orders ---
-                CheckAndTriggerStops(symbol, bid, ask);
-
-                // --- 3. PREPARE JSON DATA ---
-                var pricePayload = new
-                {
-                    Symbol = symbol,
-                    Bid = bid,
-                    Ask = ask,
-                    Timestamp = DateTime.UtcNow,
-                    BidVol = bidVol,
-                    AskVol = askVol
-                };
-
+                // PUBLISH QUOTE (PubSub is fine here)
+                var pricePayload = new { Symbol = symbol, Bid = bid, Ask = ask, Timestamp = DateTime.UtcNow };
                 string json = JsonConvert.SerializeObject(pricePayload);
 
-                // --- 4. PUBLISH TO REDIS ---
                 if (_pub != null)
                 {
                     _pub.Publish(RedisChannel.Literal($"quotes.{symbol}"), json);
-                    Console.WriteLine($"[PUB] {json}");
-                }
-                else
-                {
-                    Console.WriteLine($"[NO REDIS] {json}");
                 }
             }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"[ERROR] Processing Price: {ex.Message}");
-            }
+            catch (Exception ex) { Console.WriteLine($"[ERROR] Processing Price: {ex.Message}"); }
         }
 
         public void OnMessage(MarketDataRequestReject msg, SessionID sessionID)
         {
-            string reason = msg.IsSetText() ? msg.Text.Value : "Unknown Reason";
-            Console.WriteLine($"[REJECT] Market data request rejected: {reason}");
+            Console.WriteLine($"[REJECT] Market Data: {msg.Text.Value}");
         }
-
         public void OnMessage(QuoteCancel msg, SessionID sessionID)
         {
-            string qid = msg.IsSetQuoteID() ? msg.QuoteID.Value : "UnknownID";
-            Console.WriteLine($"[QUOTE CANCEL] Server cancelled QuoteID: {qid}");
+            string quoteID = msg.IsSetQuoteID() ? msg.QuoteID.Value : "UnknownID";
+
+            Console.ForegroundColor = ConsoleColor.Magenta;
+            Console.WriteLine($"[QUOTE CANCEL] QuoteID={quoteID}");
+            Console.ResetColor();
         }
     }
 }

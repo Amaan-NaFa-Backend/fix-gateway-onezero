@@ -77,6 +77,7 @@
 
 
 
+
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using System;
@@ -97,14 +98,14 @@ namespace Jetfyx.FixGateway
     {
         private readonly List<SocketInitiator> _initiators = new List<SocketInitiator>();
         private readonly FixApplication _app;
-        private readonly OrderListener _listener;
+        private readonly StreamOrderListener _streamListener;
         private readonly IConfiguration _config;
 
         public Worker(IConfiguration config)
         {
             _config = config;
             _app = new FixApplication();
-            _listener = new OrderListener(_config, _app);
+            _streamListener = new StreamOrderListener(_config, _app);
         }
 
         protected override Task ExecuteAsync(CancellationToken stoppingToken)
@@ -114,7 +115,8 @@ namespace Jetfyx.FixGateway
             StartFixSession("FixConfig/quote.cfg", _app);
             StartFixSession("FixConfig/trade.cfg", _app); 
 
-            _listener.StartListening(stoppingToken); 
+            Console.WriteLine("[SYSTEM] Starting Redis Streams consumer...");
+            _streamListener.StartListening(stoppingToken);
 
             Console.WriteLine("[SYSTEM] Gateway Running. Waiting for orders...");
 
